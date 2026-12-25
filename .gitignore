@@ -1,0 +1,10 @@
+build/
+build-*/
+pdf_renders/
+*.o
+*.a
+*.so
+build*/
+docs/*.aux
+docs/*.log
+docs/*.out

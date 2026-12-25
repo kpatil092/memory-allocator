@@ -1,0 +1,431 @@
+\documentclass[11pt,a4paper]{article}
+
+% Memory allocator technical report. Compile with pdfLaTeX:
+%   cd docs && pdflatex -interaction=nonstopmode Memory_Allocator_Report.tex
+%   cd docs && pdflatex -interaction=nonstopmode Memory_Allocator_Report.tex
+
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{lmodern}
+\usepackage{microtype}
+\usepackage[a4paper,margin=24mm,headheight=15pt,footskip=14mm]{geometry}
+\usepackage{graphicx}
+\usepackage{xcolor}
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage{longtable}
+\usepackage{array}
+\usepackage{enumitem}
+\usepackage{listings}
+\usepackage{caption}
+\usepackage{float}
+\usepackage{fancyhdr}
+\usepackage{titlesec}
+\usepackage{hyperref}
+\usepackage{lastpage}
+\usepackage{amsmath}
+\usepackage{xspace}
+
+\definecolor{ink}{HTML}{243447}
+\definecolor{muted}{HTML}{5D6B78}
+\definecolor{accent}{HTML}{27648A}
+\definecolor{pale}{HTML}{EFF4F7}
+\definecolor{codebg}{HTML}{F5F7F9}
+\definecolor{rule}{HTML}{D7E0E7}
+
+\hypersetup{
+  colorlinks=true,
+  linkcolor=accent,
+  urlcolor=accent,
+  citecolor=accent,
+  pdftitle={Memory Allocator: Design and Implementation of a Custom Memory Allocator},
+  pdfsubject={C++20 memory allocator engineering report},
+  pdfauthor={}
+}
+
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{5pt plus 1pt minus 1pt}
+\setlist[itemize]{leftmargin=1.5em,itemsep=2pt,topsep=3pt}
+\setlist[enumerate]{leftmargin=1.7em,itemsep=2pt,topsep=3pt}
+\renewcommand{\arraystretch}{1.16}
+
+\titleformat{\section}{\Large\bfseries\color{ink}}{\thesection}{0.65em}{}
+  [\vspace{2pt}\color{rule}\titlerule]
+\titleformat{\subsection}{\large\bfseries\color{ink}}{\thesubsection}{0.65em}{}
+\titleformat{\subsubsection}{\normalsize\bfseries\color{ink}}{\thesubsubsection}{0.65em}{}
+\titlespacing*{\section}{0pt}{18pt}{8pt}
+\titlespacing*{\subsection}{0pt}{12pt}{4pt}
+\titlespacing*{\subsubsection}{0pt}{9pt}{3pt}
+
+\pagestyle{fancy}
+\fancyhf{}
+\fancyhead[L]{\small\color{muted}Memory Allocator}
+\fancyhead[R]{\small\color{muted}Technical report}
+\fancyfoot[L]{\small\color{muted}C++20 allocator prototype}
+\fancyfoot[R]{\small\color{muted}\thepage\ / \pageref{LastPage}}
+\renewcommand{\headrulewidth}{0.4pt}
+\renewcommand{\footrulewidth}{0pt}
+
+\lstdefinestyle{cppstyle}{
+  language=C++,
+  basicstyle=\ttfamily\small,
+  keywordstyle=\color{accent}\bfseries,
+  commentstyle=\color{muted}\itshape,
+  stringstyle=\color{ink},
+  backgroundcolor=\color{codebg},
+  frame=single,
+  rulecolor=\color{rule},
+  framerule=0.4pt,
+  breaklines=true,
+  columns=fullflexible,
+  keepspaces=true,
+  showstringspaces=false,
+  xleftmargin=5pt,
+  xrightmargin=5pt,
+  aboveskip=7pt,
+  belowskip=7pt
+}
+\lstset{style=cppstyle}
+
+\newcommand{\Mops}{Mops/s\xspace}
+\newcommand{\note}[1]{\textcolor{muted}{\small #1}}
+\newcommand{\pathcode}[1]{\texttt{\detokenize{#1}}}
+
+\begin{document}
+
+% -----------------------------------------------------------------------------
+% Title page
+% -----------------------------------------------------------------------------
+\thispagestyle{empty}
+\vspace*{12mm}
+{\large\bfseries\color{accent}SYSTEMS ENGINEERING PROJECT}\par
+\vspace{12mm}
+{\Huge\bfseries\color{ink}Memory Allocator}\par
+\vspace{4mm}
+{\LARGE\color{muted}Design and implementation of a custom C++20 memory allocator}\par
+\vspace{13mm}
+\color{rule}\rule{\linewidth}{1.2pt}\color{black}
+\vspace{10mm}
+\begin{tabularx}{\linewidth}{@{}>{\bfseries}p{38mm}X@{}}
+Project & Linux-oriented allocator prototype\\
+Implementation & C++20, anonymous \pathcode{mmap} mappings, slab allocation and sharded arenas\\
+V2 changes & Bounded thread-local magazines and large-mapping reuse\\
+Validation & Release tests, AddressSanitizer, UndefinedBehaviorSanitizer and ThreadSanitizer\\
+Benchmark & Five trials per configuration; 1, 2, 4 and 8 worker threads\\
+Report date & 25 December 2026\\
+\end{tabularx}
+\vfill
+\begin{minipage}{0.92\linewidth}
+\color{ink}\large\bfseries Scope of this report\par
+\color{muted}\normalsize
+This report describes the allocator that is present in the accompanying source tree and records the results captured on the stated test host. It is an engineering prototype for studying allocation policies, synchronization and memory reuse. It is not presented as a drop-in replacement for the system allocator.
+\end{minipage}
+\vspace{10mm}
+\color{rule}\rule{\linewidth}{0.8pt}\color{black}
+\vspace{3mm}
+\note{The source code, test logs, benchmark CSV and scripts are included with the project archive.}
+\newpage
+\setcounter{page}{1}
+
+\section{Overview}
+
+This implementation handles small objects through size classes and sends larger requests down a separate path. It obtains memory from Linux using anonymous mappings, divides the small-object region into fixed-size slots, and keeps free slots in size-class lists. The first version used arena locks for the central allocation and release paths. The second version adds bounded thread-local magazines for small blocks and a reuse cache for large mappings.
+
+The work started with a straightforward question: how much of the cost in a simple allocator comes from repeatedly acquiring locks and asking the kernel for memory? V2 addresses both costs, but the measurements show that the answer depends heavily on the workload. The magazine path helps against the original implementation. It does not make the allocator uniformly faster than the allocator supplied by the host system.
+
+The project has four main goals:
+\begin{itemize}
+  \item implement the mechanics of a slab-based allocator rather than wrapping \pathcode{malloc};
+  \item support allocation and deallocation from multiple threads, including cross-thread frees;
+  \item test reuse, alignment, accounting and concurrent execution under sanitizers; and
+  \item compare design changes using repeatable traces and record both improvements and regressions.
+\end{itemize}
+
+The public interface provides \pathcode{allocate}, \pathcode{deallocate}, \pathcode{reallocate} and \pathcode{allocate_zeroed}. Returned pointers are aligned for \pathcode{std::max_align_t}. Over-aligned allocation is outside the current interface.
+
+\section{Allocator design}
+
+\subsection{Small allocations}
+
+Requests up to 4096 payload bytes are assigned to one of 16 size classes:
+\begin{center}
+\small
+\begin{tabular}{rrrrrrrr}
+\toprule
+16 & 32 & 48 & 64 & 96 & 128 & 192 & 256\\
+384 & 512 & 768 & 1024 & 1536 & 2048 & 3072 & 4096\\
+\bottomrule
+\end{tabular}
+\end{center}
+
+Each class is backed by slabs, normally 64 KiB and rounded to a page boundary. A slab belongs to one arena and one size class. It contains a header and a free list of fixed-size slots. When the central free list for a class is empty, the arena maps another slab and adds its slots to the list. This amortizes system mapping calls over many small allocations.
+
+The class scheme makes the common allocation path simple, but it also introduces internal fragmentation: a request is rounded up to the next class. Slabs can also retain unused capacity while they contain live allocations or cached blocks. The allocator retains one empty slab for an arena/class pair and can release additional empty slabs after safe reclamation.
+
+\subsection{Arenas and thread-local magazines}
+
+Arena sharding keeps the central slab lists behind separate mutexes instead of one global small-allocation lock. A thread selects an arena when it needs to refill its local cache. This reduces contention in the central path, although it does not remove locking altogether.
+
+V2 adds a bounded magazine for each size class used by a thread. Each magazine can hold up to 16 blocks. A cache hit returns a block without taking an arena mutex. When a magazine has no available block, it obtains one from an arena. On deallocation, the freeing thread places the block in its own magazine, even when another thread originally allocated it.
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=0.98\linewidth]{architecture_v2.png}
+  \caption{The two allocation paths. Small requests use magazines and arena-backed slabs; larger requests use the mapping cache.}
+  \label{fig:architecture}
+\end{figure}
+
+The block header records the source arena and slab. When a magazine fills, half of its entries are returned to their owning arenas in batches. A magazine can contain blocks from more than one arena, so the flush groups blocks by owner. Slab reclamation is delayed until all entries in the flush batch have been returned. Without that ordering, reclaiming a slab after processing one entry could unmap memory still referenced by another entry in the same batch.
+
+Thread-local cache destruction flushes that thread's entries. The allocator also tracks registered caches so it can flush them during its own destruction. The API requires all worker threads to stop using the allocator before it is destroyed; concurrent destruction is not supported.
+
+\subsection{Large allocations}
+
+Requests larger than 4096 bytes receive page-rounded anonymous mappings. With caching enabled, deallocated mappings can be retained in a best-fit list, subject to a 16 MiB total retention limit per allocator. A matching mapping is reused when one is large enough; otherwise the allocator requests a new mapping from the kernel.
+
+This path avoids repeated \pathcode{mmap}/\pathcode{munmap} calls for recurring large sizes. The current implementation protects the cache with one mutex and searches it linearly. That is a deliberate first implementation, not a claim that the large-object path scales without contention. The benchmark results at higher thread counts show why this part deserves further work.
+
+\subsection{Configuration and trade-offs}
+
+The \pathcode{enable_caches} option turns both V2 mechanisms on or off. With caches disabled, the same allocator code uses the central arena/free-list path. This gives the benchmark a useful baseline for estimating the effect of the caches without comparing two unrelated implementations.
+
+The main trade-offs are summarized below.
+\begin{table}[H]
+\centering
+\small
+\begin{tabularx}{\linewidth}{@{}p{34mm}X X@{}}
+\toprule
+Design choice & Benefit & Cost or limitation\\
+\midrule
+Fixed size classes & Fast slot selection and simple free lists & Internal fragmentation from rounding\\
+Slab mappings & Amortizes kernel mapping calls & Partially used slabs retain capacity\\
+Sharded arenas & Reduces competition on one central lock & Threads can still collide on an arena\\
+Thread magazines & Cache hits avoid arena locking & Cached slots remain reserved until flushed\\
+Large-map cache & Reuses page-rounded mappings & Global mutex and linear best-fit search\\
+Atomic statistics & Exposes live and mapped-byte counters & Updates add work to allocation paths\\
+\bottomrule
+\end{tabularx}
+\caption{The main implementation choices and their costs.}
+\end{table}
+
+\section{Using the allocator}
+
+The following example shows the public API. The allocator must remain alive until every pointer obtained from it has been released.
+
+\begin{lstlisting}
+memory_allocator::Allocator allocator({
+    .arena_count = 8,
+    .slab_bytes = 64 * 1024,
+    .enable_caches = true
+});
+
+void* p = allocator.allocate(120);
+p = allocator.reallocate(p, 300);
+allocator.deallocate(p);
+\end{lstlisting}
+
+The implementation expects pointers passed to \pathcode{deallocate} or \pathcode{reallocate} to belong to the same allocator and not to have been freed already. Null deallocation is supported. Foreign pointers, stale pointers and double frees are outside the API contract. The allocator is Linux-specific because its memory provider uses \pathcode{mmap} and \pathcode{munmap}.
+
+To build and run the release tests from the repository root:
+\begin{lstlisting}[language=bash]
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j
+ctest --test-dir build --output-on-failure
+\end{lstlisting}
+
+The project includes separate scripts for release testing, sanitizer testing and benchmarking. The report source can be compiled with \pathcode{pdflatex}; the archive includes a helper script for that step.
+
+\section{Correctness and validation}
+
+The test suite checks the boundary conditions that are easy to get wrong in an allocator: class selection, alignment, reuse, payload preservation, cross-thread release and allocator teardown. Randomized tests write data into allocated blocks and verify it before release. Concurrent tests use the same approach so that accidental overlap or incorrect reuse is more likely to be detected.
+
+\begin{table}[H]
+\centering
+\small
+\begin{tabularx}{\linewidth}{@{}p{43mm}X@{}}
+\toprule
+Test area & Coverage\\
+\midrule
+Size classes and alignment & Representative class boundaries, large requests, max-align alignment and payload reads/writes\\
+Zeroing and reallocation & Zero-initialized memory, growth, in-place size changes and prefix preservation\\
+Randomized reuse & 30,000 pseudo-random allocate/free decisions with payload verification\\
+Cross-thread deallocation & 20,000 allocations created by one thread and released by another\\
+Concurrent stress & Eight workers issuing mixed-size allocations and checking payloads\\
+Large mapping cache & Reuse when enabled and immediate unmapping in baseline mode\\
+Magazine lifecycle & Same-thread reuse, worker exit flush and repeated allocator construction/destruction\\
+Overflow and accounting & Multiplication-overflow rejection and final live-allocation/byte accounting\\
+\bottomrule
+\end{tabularx}
+\caption{The principal correctness test groups.}
+\end{table}
+
+The captured validation logs record successful Release, AddressSanitizer plus UndefinedBehaviorSanitizer, and ThreadSanitizer runs. The sanitizer configurations were built separately. No sanitizer diagnostics were reported in those runs.
+
+That result should be read with the usual limits: a passing sanitizer run covers the interleavings and inputs exercised by the tests; it does not prove correctness for every possible schedule or invalid API call. Longer randomized runs, fault injection for failed mappings, and testing on additional compiler and CPU combinations remain useful follow-up work.
+
+\section{Benchmark method}
+
+The benchmark compares three cases:
+\begin{enumerate}
+  \item \textbf{Uncached baseline:} the V2 code with thread magazines and large-mapping reuse disabled;
+  \item \textbf{Cached implementation:} the same allocator with both caches enabled; and
+  \item \textbf{system allocator:} the process's default \pathcode{malloc}/\pathcode{free} implementation.
+\end{enumerate}
+
+Each case receives the same deterministic, pre-generated allocation trace. Trace creation and worker-thread creation happen before timing. Workers wait at a start barrier, execute their trace, and then wait at a completion barrier. The timer stops before thread joins, so thread-local cache destruction is not included in the throughput interval. Each allocation in a trace is eventually paired with a deallocation.
+
+The captured run used 20,000 generated operations per worker and five independent trials for every workload, allocator and thread-count combination. It tested 1, 2, 4 and 8 workers. Latency is sampled once every 128 trace operations. The reported p50, p95 and p99 values are percentiles of those samples, not a full per-operation latency histogram.
+
+\begin{table}[H]
+\centering
+\small
+\begin{tabularx}{\linewidth}{@{}p{31mm}p{39mm}X@{}}
+\toprule
+Workload & Request sizes & Maximum live objects per worker\\
+\midrule
+\pathcode{small_churn} & 16--256 bytes & 512\\
+\pathcode{mixed_sizes} & 32 bytes--16 KiB & 256\\
+\pathcode{large_heavy} & About 4 KiB--1 MiB & 32\\
+\bottomrule
+\end{tabularx}
+\caption{Benchmark workload definitions.}
+\end{table}
+
+\subsection{Host used for the captured run}
+
+\begin{tabularx}{\linewidth}{@{}p{42mm}X@{}}
+Operating system & Linux 6.18.64, x86\_64\\
+CPU & Intel Xeon Platinum 8573C\\
+Logical CPUs exposed to the process & 5\\
+Page size & 4096 bytes\\
+Compiler & GCC 14.2.0\\
+Build & Release, C++20; CMake 3.31.6\\
+\end{tabularx}
+
+The eight-worker case is oversubscribed on this host. Some trial-to-trial variation is also visible in the raw CSV, particularly for the system allocator under the mixed-size workload. Five trials are enough to make the included experiment repeatable, but not enough to support broad claims about allocator performance. A longer run on a dedicated machine, with CPU affinity and more trials, would provide stronger evidence.
+
+\section{Results}
+
+Throughput is reported as the median number of allocation/deallocation trace operations completed per second. The charts show the three allocator configurations at each worker count. The CSV in the project archive contains the median, mean, standard deviation and sampled latency percentiles for every configuration.
+
+\subsection{Small-object churn}
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=0.84\linewidth]{small_churn_throughput_v2.png}
+  \caption{Small-object churn: median throughput across the five trials.}
+  \label{fig:small}
+\end{figure}
+
+At one worker, V2 reaches 24.49 \Mops, compared with 17.63 \Mops for the cache-disabled baseline. The gain is smaller with eight workers: 16.32 \Mops against 15.23 \Mops. The host allocator is faster in all four configurations, and the gap grows with the worker count.
+
+The magazines improve the allocator relative to its central-list path, but they do not eliminate the remaining per-operation work. The allocator still updates statistics, performs size-class and block bookkeeping, and occasionally refills or flushes magazines. The current result does not justify describing the small-object path as faster than system allocation.
+
+\subsection{Mixed-size allocations}
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=0.84\linewidth]{mixed_sizes_throughput_v2.png}
+  \caption{Mixed-size workload: median throughput across the five trials.}
+  \label{fig:mixed}
+\end{figure}
+
+V2 improves on the uncached baseline by between about 7.3 and 23.7 times in this trace. At one worker, its median is 13.37 \Mops, close to the system allocator's 16.16 \Mops. At two, four and eight workers, the system allocator is faster by approximately 4.8, 3.7 and 9.2 times, respectively.
+
+This workload includes requests above the 4096-byte small-object limit, so it exercises the large-mapping reuse cache as well as the small-object magazines. The strong V1-to-V2 improvement shows that reusing mappings is beneficial for this trace. The multi-worker gap suggests that the global large-cache mutex and linear best-fit search need attention.
+
+\subsection{Large-heavy allocations}
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=0.84\linewidth]{large_heavy_throughput_v2.png}
+  \caption{Large-heavy workload: median throughput across the five trials.}
+  \label{fig:large}
+\end{figure}
+
+The largest measured gain appears with one worker: V2 reaches 12.90 \Mops, while the system allocator reaches 2.99 \Mops. In this specific trace, V2 is about 4.3 times faster. The two-, four- and eight-worker results reverse that comparison; the system allocator is faster at each of those worker counts.
+
+The single-worker result is consistent with the intended use of the large-map cache: once an appropriately sized mapping has been retained, a later request can reuse it instead of making another system mapping call. At higher concurrency, the shared cache lock and linear search become more visible. This is a workload-specific result, not evidence that the allocator is generally faster for large allocations.
+
+\subsection{Throughput summary}
+
+\small
+\begin{longtable}{@{}llrrrr@{}}
+\toprule
+Workload & Threads & V1 & V2 & System & V2/V1\\
+\midrule
+\endfirsthead
+\toprule
+Workload & Threads & V1 & V2 & System & V2/V1\\
+\midrule
+\endhead
+Small churn & 1 & 17.63 & 24.49 & 53.53 & 1.39x\\
+Small churn & 2 & 14.57 & 22.80 & 68.94 & 1.57x\\
+Small churn & 4 & 13.39 & 18.54 & 103.77 & 1.38x\\
+Small churn & 8 & 15.23 & 16.32 & 167.69 & 1.07x\\
+\addlinespace
+Mixed sizes & 1 & 1.19 & 13.37 & 16.16 & 11.27x\\
+Mixed sizes & 2 & 0.41 & 6.43 & 30.86 & 15.85x\\
+Mixed sizes & 4 & 0.33 & 7.71 & 28.58 & 23.66x\\
+Mixed sizes & 8 & 0.73 & 5.36 & 49.19 & 7.33x\\
+\addlinespace
+Large heavy & 1 & 0.35 & 12.90 & 2.99 & 37.06x\\
+Large heavy & 2 & 0.12 & 3.97 & 4.98 & 31.93x\\
+Large heavy & 4 & 0.09 & 3.67 & 5.04 & 39.23x\\
+Large heavy & 8 & 0.24 & 2.39 & 5.71 & 9.87x\\
+\bottomrule
+\caption{Median throughput in millions of operations per second. The system column is the host's default allocator.}\label{tab:summary}
+\end{longtable}
+\normalsize
+
+\section{Limitations and next steps}
+
+The benchmark results point to specific places where the implementation can be improved. They also define the limits of what can reasonably be claimed about the current version.
+
+\begin{table}[H]
+\centering
+\small
+\begin{tabularx}{\linewidth}{@{}p{32mm}X X@{}}
+\toprule
+Priority & Current limitation & Next experiment\\
+\midrule
+High & Large-map cache uses one mutex and a linear best-fit search & Separate mapping bins or per-size-class caches; measure contention\\
+High & Small-object churn remains slower than system allocation & Profile statistics updates and tune magazine refill/flush sizes\\
+Medium & No per-class fragmentation report & Track requested bytes, slot capacity, free slots and retained mappings\\
+Medium & Only max-align alignment is supported & Add an explicit over-aligned allocation path\\
+Medium & Tests cover finite traces and selected interleavings & Add longer fuzz runs and mapping-failure injection\\
+\bottomrule
+\end{tabularx}
+\caption{Follow-up work based on the current implementation and measurements.}
+\end{table}
+
+There are also limits in the API and portability. The memory provider is Linux-specific. The allocator is not hardened against arbitrary invalid pointers, foreign pointers or double frees. The large-map cache trades fewer mapping calls for bounded memory retention. Magazine entries can also retain free slots until a flush or thread exit. These are documented constraints, not hidden implementation details.
+
+\section{Conclusion}
+
+V2 is a useful improvement over the first allocator implementation. The magazines reduce the cost of the small-object central path, and the large-mapping cache produces a substantial gain on the included mixed and large-heavy traces. The benchmark also shows where the design falls behind: the host allocator is faster for small-object churn and for most multi-threaded configurations.
+
+That mixed result is the main engineering outcome. The implementation now has a clear set of mechanisms, tests for the important ownership and lifecycle cases, and measurements that expose the next bottlenecks. The sensible next step is not to add more allocator features indiscriminately. It is to profile the large-cache lock, understand the remaining small-path overhead, and rerun the same traces after each change.
+
+\section*{Reproducing the results}
+
+From the repository root, the following commands rebuild the project, run its validation suite, and execute the benchmark used for this report:
+\begin{lstlisting}[language=bash]
+./scripts/build_and_test.sh
+./scripts/run_validation.sh
+./scripts/run_benchmark.sh 20000 5
+\end{lstlisting}
+
+To rebuild the PDF from its LaTeX source, install a TeX Live distribution with the packages used in the preamble and run:
+\begin{lstlisting}[language=bash]
+./scripts/build_report.sh
+\end{lstlisting}
+
+The raw benchmark results are stored in \pathcode{results/benchmark_v2.csv}. The machine and compiler details are recorded in \pathcode{results/environment.txt}; validation output is kept under \pathcode{results/}.
+
+\section*{References and further reading}
+\begin{enumerate}[label={[\arabic*]},leftmargin=2em]
+  \item Linux man-pages project, \emph{mmap(2) -- map or unmap files or devices}. \url{https://man7.org/linux/man-pages/man2/mmap.2.html}
+  \item jemalloc project documentation. \url{https://jemalloc.net/}
+  \item Google, \emph{TCMalloc: Thread-Caching Malloc}. \url{https://github.com/google/tcmalloc}
+  \item allocator source, tests and captured measurements, included with this report.
+\end{enumerate}
+
+\end{document}

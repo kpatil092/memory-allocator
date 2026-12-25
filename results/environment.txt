@@ -1,0 +1,12 @@
+Benchmark environment
+Date: 2026-12-25
+OS: Linux 6.18.64 x86_64 GNU/Linux
+Compiler: c++ (Debian 14.2.0-19) 14.2.0
+CMake: cmake version 3.31.6
+Logical CPUs exposed: 5
+CPU model: Intel(R) Xeon(R) Platinum 8573C
+Page size: 4096 bytes
+Build: Release, C++20
+Benchmark: 20,000 generated operations per worker, 5 trials, 1/2/4/8 workers
+Workloads: small_churn, mixed_sizes, large_heavy
+Compared allocators: allocator_v1 (caches disabled), allocator_v2 (caches enabled), system malloc/free

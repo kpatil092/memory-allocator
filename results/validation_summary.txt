@@ -1,0 +1,29 @@
+Memory allocator validation summary
+Date: 2026-12-25
+
+Release:
+- CMake configure/build: PASS
+- CTest: 1/1 test target passed
+- Direct test executable: "All allocator tests passed."
+
+AddressSanitizer + UndefinedBehaviorSanitizer:
+- CMake configure/build: PASS
+- ASAN_OPTIONS=detect_leaks=1:halt_on_error=1
+- UBSAN_OPTIONS=halt_on_error=1
+- CTest: 1/1 test target passed
+- No sanitizer diagnostics reported
+
+ThreadSanitizer:
+- CMake configure/build: PASS
+- TSAN_OPTIONS=halt_on_error=1
+- CTest: 1/1 test target passed
+- No ThreadSanitizer diagnostics reported
+
+Benchmark:
+- 5 independent trials per workload/allocator/thread-count combination
+- 20,000 generated operations per worker plus deallocation drain
+- Trace generation and thread creation excluded from timed region
+- Sampled latency: one sample per 128 operations
+- Results: results/benchmark_v2.csv
+
+Caveat: The eight-worker benchmark is oversubscribed because this container exposes five logical CPUs. Sanitizer success applies to tested paths and does not prove all possible interleavings or arbitrary invalid-pointer handling.
